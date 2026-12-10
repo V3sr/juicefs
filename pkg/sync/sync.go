@@ -1432,6 +1432,22 @@ var dstDelayDelMu sync.Mutex
 var dstDelayDel []string
 var srcDelayDelMu sync.Mutex
 var srcDelayDel []string
+var listFailed atomic.Int64
+var skipDeleteDst atomic.Bool
+
+func markSkipDeleteDst() {
+	if skipDeleteDst.CompareAndSwap(false, true) {
+		logger.Warnf("Permission error encountered while listing source, skipping destination deletions")
+	}
+}
+
+func recordListFailure() {
+	if failed != nil {
+		failed.Increment()
+	} else {
+		listFailed.Add(1)
+	}
+}
 
 func handleExtraObject(sendTask func(object.Object) bool, dstobj object.Object, config *Config, checkpointMgr *CheckpointManager) bool {
 	if checkpointMgr.isCheckpointKey(dstobj.Key()) {
@@ -1440,7 +1456,7 @@ func handleExtraObject(sendTask func(object.Object) bool, dstobj object.Object, 
 	if config.Limit == 0 {
 		return true
 	}
-	if !config.DeleteDst || !config.Dirs && dstobj.IsDir() {
+	if !config.DeleteDst || skipDeleteDst.Load() || !config.Dirs && dstobj.IsDir() {
 		logger.Debug("Ignore extra object", dstobj.Key())
 		extra.Increment()
 		extraBytes.IncrInt64(dstobj.Size())
@@ -1473,8 +1489,22 @@ func startSingleProducer(ctx context.Context, tasks chan<- object.Object, src, d
 
 	listCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	srckeys, err := listAll(listCtx, src, prefix, startAfter, end, !config.Links, includeStart, config.ExternalSortDir)
+	srcCtx := listCtx
+	if config.DeleteDst {
+		srcCtx = object.WithOnPermissionError(listCtx, markSkipDeleteDst)
+	}
+	srckeys, err := listAll(srcCtx, src, prefix, startAfter, end, !config.Links, includeStart, config.ExternalSortDir)
 	if err != nil {
+		if errors.Is(err, os.ErrPermission) {
+			logger.Warnf("skip %s%s: %s", src, prefix, err)
+			if config.DeleteDst {
+				markSkipDeleteDst()
+			}
+			if checkpointMgr != nil {
+				checkpointMgr.MarkListDone(prefix)
+			}
+			return nil
+		}
 		return fmt.Errorf("list %s: %s", src, err)
 	}
 
@@ -1486,7 +1516,14 @@ func startSingleProducer(ctx context.Context, tasks chan<- object.Object, src, d
 	} else {
 		dstkeys, err = listAll(listCtx, dst, prefix, startAfter, end, !config.Links, includeStart, config.ExternalSortDir)
 		if err != nil {
-			return fmt.Errorf("list %s: %s", dst, err)
+			if errors.Is(err, os.ErrPermission) {
+				logger.Warnf("skip %s%s: %s", dst, prefix, err)
+				t := make(chan object.Object)
+				close(t)
+				dstkeys = t
+			} else {
+				return fmt.Errorf("list %s: %s", dst, err)
+			}
 		}
 	}
 	return produce(ctx, tasks, srckeys, dstkeys, config, checkpointMgr, prefix)
@@ -2002,7 +2039,7 @@ func restorePrefixFromCheckpoint(ctx context.Context, tasks chan<- object.Object
 	if !listDone && ctx.Err() == nil {
 		if err := startProducer(ctx, tasks, src, dst, prefix, listDepth, config, checkpointMgr); err != nil && ctx.Err() == nil {
 			logger.Errorf("Failed to restart producer for prefix %s: %v", prefix, err)
-			failed.Increment()
+			recordListFailure()
 		}
 	}
 	return true
@@ -2047,7 +2084,7 @@ func produceFromList(ctx context.Context, tasks chan<- object.Object, src, dst o
 				err := startProducer(ctx, tasks, src, dst, key, config.ListDepth, config, checkpointMgr)
 				if err != nil && ctx.Err() == nil {
 					logger.Errorf("list prefix %s: %s", key, err)
-					failed.Increment()
+					recordListFailure()
 				}
 				listedPrefix.Increment()
 			}
@@ -2188,6 +2225,15 @@ func startProducer(ctx context.Context, tasks chan<- object.Object, src, dst obj
 	srckeys, err := listCommonPrefix(listCtx, src, prefix, commonPrefix, !config.Links, startAfter, onChildPrefix, config.ExternalSortDir)
 	if err == utils.ErrNotSUP {
 		return startSingleProducer(ctx, tasks, src, dst, prefix, config, checkpointMgr)
+	} else if errors.Is(err, os.ErrPermission) {
+		logger.Warnf("skip %s%s: %s", src, prefix, err)
+		if config.DeleteDst {
+			markSkipDeleteDst()
+		}
+		if checkpointMgr != nil {
+			checkpointMgr.MarkListDone(prefix)
+		}
+		return nil
 	} else if err != nil {
 		return fmt.Errorf("list %s with delimiter: %s", src, err)
 	}
@@ -2205,13 +2251,20 @@ func startProducer(ctx context.Context, tasks chan<- object.Object, src, dst obj
 	} else {
 		dstkeys, err = listCommonPrefix(listCtx, dst, prefix, dcp, !config.Links, startAfter, dstOnChildPrefix, config.ExternalSortDir)
 		if err != nil {
-			cancel()
-			for range srckeys {
+			if errors.Is(err, os.ErrPermission) {
+				logger.Warnf("skip %s%s: %s", dst, prefix, err)
+				t := make(chan object.Object)
+				close(t)
+				dstkeys = t
+			} else {
+				cancel()
+				for range srckeys {
+				}
+				if err == utils.ErrNotSUP {
+					return startSingleProducer(ctx, tasks, src, dst, prefix, config, checkpointMgr)
+				}
+				return fmt.Errorf("list %s with delimiter: %s", dst, err)
 			}
-			if err == utils.ErrNotSUP {
-				return startSingleProducer(ctx, tasks, src, dst, prefix, config, checkpointMgr)
-			}
-			return fmt.Errorf("list %s with delimiter: %s", dst, err)
 		}
 	}
 
@@ -2257,7 +2310,7 @@ func startProducer(ctx context.Context, tasks chan<- object.Object, src, dst obj
 				err := startProducer(ctx, tasks, src, dst, prefix, listDepth-1, config, checkpointMgr)
 				if err != nil && ctx.Err() == nil {
 					logger.Errorf("list prefix %s: %s", prefix, err)
-					failed.Increment()
+					recordListFailure()
 				}
 			}(c.Key())
 		}
@@ -2285,6 +2338,8 @@ func startProducer(ctx context.Context, tasks chan<- object.Object, src, dst obj
 func Sync(ctx context.Context, src, dst object.ObjectStorage, config *Config) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	listFailed.Store(0)
+	skipDeleteDst.Store(false)
 
 	var checkpointMgr *CheckpointManager
 	var checkpoint *Checkpoint
@@ -2501,6 +2556,16 @@ func Sync(ctx context.Context, src, dst object.ObjectStorage, config *Config) er
 					}
 					return fmt.Errorf("failed to handle %d objects", n+total-handled.Current())
 				}
+			} else if n := listFailed.Load(); n > 0 {
+				return fmt.Errorf("failed to handle %d objects", n)
+			}
+			if skipDeleteDst.Load() {
+				if checkpointMgr != nil {
+					if e := checkpointMgr.Save(checkpointMgr.checkpoint); e != nil {
+						logger.Warnf("Failed to save checkpoint after failure: %v", e)
+					}
+				}
+				return fmt.Errorf("permission error encountered while listing source, skipped destination deletions")
 			}
 			if checkpointMgr != nil && !config.Dry {
 				if e := try(3, func() error {
@@ -2592,10 +2657,17 @@ func Sync(ctx context.Context, src, dst object.ObjectStorage, config *Config) er
 		} else {
 			err = startProducer(ctx, tasks, src, dst, "", config.ListDepth, config, checkpointMgr)
 		}
+		close(tasks)
 		if err != nil && ctx.Err() == nil {
+			wg.Wait()
+			if stopManager != nil {
+				stopManager()
+			}
+			if checkpointMgr != nil {
+				checkpointMgr.Stop()
+			}
 			return err
 		}
-		close(tasks)
 	} else {
 		go fetchJobs(tasks, config, uploads)
 		go func() {
@@ -2642,11 +2714,15 @@ func Sync(ctx context.Context, src, dst object.ObjectStorage, config *Config) er
 			delayDelFunc(src, srcDelayDel)
 			delWg.Done()
 		}()
-		delWg.Add(1)
-		go func() {
-			delayDelFunc(dst, dstDelayDel)
-			delWg.Done()
-		}()
+		if skipDeleteDst.Load() {
+			incrHandled(len(dstDelayDel))
+		} else {
+			delWg.Add(1)
+			go func() {
+				delayDelFunc(dst, dstDelayDel)
+				delWg.Done()
+			}()
+		}
 		delWg.Wait()
 	}
 	return syncExitFunc()

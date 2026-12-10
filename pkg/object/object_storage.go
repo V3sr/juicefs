@@ -336,6 +336,19 @@ func (l *listThread) reset() {
 	l.hasMore = false
 }
 
+type onPermissionErrorKey struct{}
+
+// WithOnPermissionError returns a context that invokes fn whenever
+// ListAllWithDelimiter skips a subdirectory due to a permission error.
+func WithOnPermissionError(ctx context.Context, fn func()) context.Context {
+	return context.WithValue(ctx, onPermissionErrorKey{}, fn)
+}
+
+func onPermissionError(ctx context.Context) func() {
+	fn, _ := ctx.Value(onPermissionErrorKey{}).(func())
+	return fn
+}
+
 func ListAllWithDelimiter(ctx context.Context, store ObjectStorage, prefix, start, end string, followLink bool) (<-chan Object, error) {
 	marker := start
 	if start != "" && strings.HasPrefix(start, prefix) {
@@ -346,10 +359,13 @@ func ListAllWithDelimiter(ctx context.Context, store ObjectStorage, prefix, star
 	}
 	entries, _, _, err := store.List(ctx, prefix, marker, "", "/", 1e9, followLink)
 	if err != nil {
-		logger.Errorf("list %s: %s", prefix, err)
+		if !errors.Is(err, os.ErrPermission) {
+			logger.Errorf("list %s: %s", prefix, err)
+		}
 		return nil, err
 	}
 
+	onPermErr := onPermissionError(ctx)
 	listed := make(chan Object, 10240)
 	var walk func(string, []Object) error
 	walk = func(prefix string, entries []Object) error {
@@ -412,17 +428,43 @@ func ListAllWithDelimiter(ctx context.Context, store ObjectStorage, prefix, star
 				t.cond.WaitWithTimeout(time.Millisecond * 10)
 			}
 			if t.err != nil {
+				if errors.Is(t.err, os.ErrPermission) {
+					logger.Warnf("skip %s: %s", key, t.err)
+					if onPermErr != nil {
+						onPermErr()
+					}
+					t.ready = false
+					t.cond.Signal()
+					t.reset()
+					t.Unlock()
+					continue
+				}
 				err = t.err
 				t.Unlock()
+				if ctx.Err() == nil {
+					logger.Errorf("list %s: %s", key, err)
+				}
 				return err
 			}
+			skipped := false
 			for t.hasMore {
 				var more []Object
 				startAfter := t.entries[len(t.entries)-1].Key()
 				more, t.hasMore, t.nextToken, t.err = store.List(ctx, key, startAfter, t.nextToken, "/", 1e9, followLink)
 				if t.err != nil {
+					if errors.Is(t.err, os.ErrPermission) {
+						logger.Warnf("skip %s: %s", key, t.err)
+						if onPermErr != nil {
+							onPermErr()
+						}
+						skipped = true
+						break
+					}
 					err = t.err
 					t.Unlock()
+					if ctx.Err() == nil {
+						logger.Errorf("list %s: %s", key, err)
+					}
 					return err
 				}
 				t.entries = append(t.entries, more...)
@@ -432,6 +474,10 @@ func ListAllWithDelimiter(ctx context.Context, store ObjectStorage, prefix, star
 			children := t.entries
 			t.reset()
 			t.Unlock()
+
+			if skipped {
+				continue
+			}
 
 			err = walk(key, children)
 			if err != nil {

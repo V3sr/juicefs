@@ -345,6 +345,9 @@ func (n *nfsStore) List(ctx context.Context, prefix, marker, token, delimiter st
 			if os.IsNotExist(err) {
 				return nil, false, "", nil
 			}
+			if errors.Is(err, nfs.NFS3Error(nfs.NFS3ErrAcces)) {
+				return nil, false, "", fmt.Errorf("%w: %w", os.ErrPermission, err)
+			}
 			return nil, false, "", err
 		}
 		objs = append(objs, obj)
@@ -354,12 +357,11 @@ func (n *nfsStore) List(ctx context.Context, prefix, marker, token, delimiter st
 	}
 	entries, err := n.readDirSorted(ctx, dir, followLink)
 	if err != nil {
-		if os.IsPermission(err) || errors.Is(err, nfs.NFS3Error(nfs.NFS3ErrAcces)) {
-			logger.Warnf("skip %s: %s", dir, err)
-			return nil, false, "", nil
-		}
 		if os.IsNotExist(err) {
 			return nil, false, "", nil
+		}
+		if errors.Is(err, nfs.NFS3Error(nfs.NFS3ErrAcces)) {
+			return nil, false, "", fmt.Errorf("%w: %w", os.ErrPermission, err)
 		}
 		return nil, false, "", err
 	}
